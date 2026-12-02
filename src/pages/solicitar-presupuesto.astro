@@ -9,6 +9,14 @@ import Footer from '../components/Footer.astro';
         input:invalid {
             background-color:#f002;
           }
+    /* Campo trampa del formulario: fuera de pantalla, nunca visible. */
+    .sp-trampa {
+        position: absolute;
+        left: -9999px;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+    }
     </style>
         <script is:inline>
                 // Formularios de SolarPool. Van a nuestra propia función
@@ -16,16 +24,21 @@ import Footer from '../components/Footer.astro';
                 // todos los datos y el recorrido, y NO le responde nada al cliente.
                 const SOLARPOOL_ENDPOINT = "https://ddocohkgabfhsolfarvr.supabase.co/functions/v1/solarpool-contact";
 
-                // humanproof: genera una suma simple y valida en el submit
-                function initHumanProof(formId) {
-                        try {
-                                const a = Math.floor(Math.random() * 8) + 1;
-                                const b = Math.floor(Math.random() * 8) + 1;
-                                const q = document.getElementById(formId + '-hp-question');
-                                const hidden = document.getElementById(formId + '-hp-expected');
-                                if (q) q.textContent = `¿Cuánto es ${a} + ${b}?`;
-                                if (hidden) hidden.value = String(a + b);
-                        } catch (e) { console.log('initHumanProof error', e); }
+                // Verificación: el servidor emite un token firmado, con
+                // vencimiento y de un solo uso. Reemplaza a la suma aleatoria,
+                // que no protegía nada porque la respuesta esperada viajaba en
+                // un input oculto de esta misma página y el bot la leía.
+                let solarpoolToken = null;
+                let solarpoolTokenPedido = null;
+
+                function pedirToken() {
+                        if (!solarpoolTokenPedido) {
+                                solarpoolTokenPedido = fetch(SOLARPOOL_ENDPOINT, { method: 'GET' })
+                                        .then(function (r) { return r.json(); })
+                                        .then(function (d) { solarpoolToken = d && d.token ? d.token : null; return solarpoolToken; })
+                                        .catch(function () { solarpoolTokenPedido = null; return null; });
+                        }
+                        return solarpoolTokenPedido;
                 }
 
                 // Junta TODOS los campos del formulario, incluso los que sólo
@@ -48,15 +61,11 @@ import Footer from '../components/Footer.astro';
                         const form = document.querySelector('#' + formId);
                         if (!form) return false;
                         const boton = form.querySelector('button[type="button"]');
-                        const campos = recolectarCampos(form);
 
-                        const esperado = form.querySelector('#' + formId + '-hp-expected')?.value;
-                        const respuesta = form.querySelector('input[name="captcha"]')?.value;
-                        if (!esperado || !respuesta || String(respuesta).trim() !== String(esperado).trim()) {
-                                alert('Por favor responda correctamente la pregunta de verificación humana.');
-                                initHumanProof(formId);
-                                return false;
-                        }
+                        if (typeof form.reportValidity === 'function' && !form.reportValidity()) return false;
+
+                        const campos = recolectarCampos(form);
+                        campos.form_token = solarpoolToken || (await pedirToken()) || '';
 
                         if (boton) {
                                 boton.dataset.textoOriginal = boton.textContent;
@@ -76,6 +85,8 @@ import Footer from '../components/Footer.astro';
                                 });
                                 const data = await res.json().catch(function () { return null; });
                                 if (!res.ok || !data || !data.ok) {
+                                        // El token se gasta en cada intento: pedir uno nuevo.
+                                        solarpoolToken = null; solarpoolTokenPedido = null; pedirToken();
                                         throw new Error((data && data.error) || 'No pudimos enviar el formulario. Intente nuevamente.');
                                 }
 
@@ -104,9 +115,10 @@ import Footer from '../components/Footer.astro';
                 }
 
                 if (typeof window !== 'undefined') {
-                        document.addEventListener('DOMContentLoaded', function(){ initHumanProof('budget-form'); });
+                        document.addEventListener('DOMContentLoaded', pedirToken);
                 }
                 </script>
+
 
 	<Header page="presupuesto"/>
 <!-- Header Start -->
@@ -290,12 +302,13 @@ import Footer from '../components/Footer.astro';
                                     </div>
                                     <div class="col-12 text-center">
                                         <div class="row g-2 justify-content-center align-items-center">
-                                            <div class="col-lg-8">
-                                                <div id="budget-form-hp-question" class="form-text mb-2">&nbsp;</div>
-                                                <input type="text" class="form-control" name="captcha" placeholder="Respuesta" aria-label="Captcha" required>
-                                                <input type="hidden" id="budget-form-hp-expected" name="hp_expected" value="">
+                                            <!-- Campo trampa: invisible y fuera del foco. Una persona
+                                                 nunca lo completa; si llega lleno es un bot. -->
+                                            <div class="sp-trampa" aria-hidden="true">
+                                                <label for="budget-empresa-web">No completar</label>
+                                                <input type="text" id="budget-empresa-web" name="empresa_web" tabindex="-1" autocomplete="off">
                                             </div>
-                                            <div class="col-lg-4 text-center">
+                                            <div class="col-12 text-center">
                                                 <button type="button" id="send" class="btn btn-primary rounded-pill py-3 px-5" onclick="submitToAPI(event);">Enviar Solicitud</button>
                                             </div>
                                         </div>

@@ -61,7 +61,7 @@ const ORDEN = [
 ]
 
 // Campos de control: no son datos del lead.
-const IGNORAR = new Set(["captcha", "hp_expected"])
+const IGNORAR = new Set(["captcha", "hp_expected", "form_token", "empresa_web"])
 
 type Meta = {
   pagina?: string
@@ -85,7 +85,7 @@ function cors(origin: string | null) {
   return {
     "Access-Control-Allow-Origin": permitido,
     "Access-Control-Allow-Headers": "Content-Type, Authorization, apikey, x-client-info",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Vary": "Origin",
   }
 }
@@ -113,10 +113,32 @@ function escapar(valor: string): string {
 // ---------------------------------------------------------------- atribución
 
 // Pileta (climatización solar) vs Cobertores, según por dónde anduvo.
+const NO_ES_SOLARPOOL: Array<{ palabras: string[]; motivo: string }> = [
+  { palabras: ["curriculum", "currículum", "cv adjunto", "busco trabajo", "postul", "enviar mi cv", "mi perfil laboral"], motivo: "CV / empleo" },
+  { palabras: ["proveedor", "distribuidor", "mayorista", "fabricante", "importador", "lista de precios mayorista", "representante de la marca"], motivo: "proveedor" },
+  { palabras: ["publicidad", "marketing", "posicionamiento", "seo", "agencia", "pauta", "colaboracion comercial", "colaboración comercial"], motivo: "publicidad" },
+  { palabras: ["panel fotovoltaico", "paneles fotovoltaicos", "fotovoltaic", "on grid", "off grid", "ongrid", "offgrid", "inyeccion a red", "inyección a red", "factura de luz", "edenor", "edesur", "generacion distribuida", "generación distribuida", "bateria de litio", "batería de litio"], motivo: "consulta de SolarPower" },
+  { palabras: ["curso", "capacitacion", "capacitación", "academia", "estudiante"], motivo: "academia" },
+]
+
+// Por el formulario de SolarPool no entra solo negocio de SolarPool: tambien
+// caen proveedores, CVs, agencias y consultas de paneles que son de SolarPower.
+// Esos NO se fuerzan a una bandeja de pileta: se devuelven con bandeja null
+// para que el CRM los clasifique por lo que piden, como cualquier otro lead.
+// La bandeja se fija solo cuando el pedido es de pileta o de cobertores.
 function clasificarBandeja(meta: Meta, campos: Record<string, string>): {
-  bandeja: string
+  bandeja: string | null
   producto: string
 } {
+  // Para descartar que sea de SolarPool manda lo que escribio la persona,
+  // no las paginas que miro: todo el sitio habla de piletas.
+  const loQuePidio = [campos.message ?? "", campos.otros_comentarios ?? ""].join(" ").toLowerCase()
+  for (const { palabras, motivo } of NO_ES_SOLARPOOL) {
+    if (palabras.some((p) => loQuePidio.includes(p))) {
+      return { bandeja: null, producto: `No es de SolarPool (${motivo})` }
+    }
+  }
+
   const rastro = [
     meta.pagina ?? "",
     meta.referrer ?? "",
@@ -124,8 +146,7 @@ function clasificarBandeja(meta: Meta, campos: Record<string, string>): {
     meta.landing_query ?? "",
     ...(meta.recorrido ?? []),
     Object.values(meta.utm ?? {}).join(" "),
-    campos.otros_comentarios ?? "",
-    campos.message ?? "",
+    loQuePidio,
   ].join(" ").toLowerCase()
 
   if (rastro.includes("cobertor") || rastro.includes("manta termica") || rastro.includes("manta térmica")) {
@@ -212,7 +233,7 @@ function layout(asunto: string, cuerpo: string) {
 function armarEmail(
   p: Payload,
   producto: string,
-  bandeja: string,
+  bandeja: string | null,
   origen: string,
   id: number,
   cmId: number | null,
@@ -254,7 +275,10 @@ function armarEmail(
     fila("Entró al sitio por", escapar(meta.landing ? soloPath(meta.landing) + (meta.landing_query || "") : "—"), true),
     fila("Canal", escapar(origen), true),
     fila("Producto detectado", escapar(producto)),
-    fila("Bandeja del CRM", escapar(bandeja === "solarpool_cobertores" ? "SolarPool · Cobertores" : "SolarPool · Pileta")),
+    fila("Bandeja del CRM", escapar(
+      bandeja === "solarpool_cobertores" ? "SolarPool · Cobertores"
+      : bandeja === "solarpool_pileta"   ? "SolarPool · Pileta"
+      : "Sin fijar: lo clasifica el CRM por lo que pide")),
     recorrido.length
       ? fila("Recorrido", recorrido.map((r) => escapar(r)).join(" <span style=\"color:#9ab\">→</span> "))
       : "",
@@ -325,6 +349,80 @@ async function enviarAviso(asunto: string, html: string, texto: string, responde
   })
 }
 
+// --------------------------------------------------------------- verificacion
+
+// La suma aleatoria no servia: la respuesta esperada viajaba en un input oculto
+// de la misma pagina, asi que el bot la leia y la mandaba. Ahora el servidor
+// emite un token firmado con HMAC, que vence, que es de un solo uso y cuyo
+// secreto nunca sale del servidor. Para el visitante es invisible.
+const EDAD_MINIMA_MS = 3_000        // nadie completa un formulario en 3 segundos
+const EDAD_MAXIMA_MS = 12 * 60 * 60_000  // 12 h: el token es de un solo uso,
+                                        // alargarlo no lo debilita y evita que venza
+                                        // con la pagina abierta un rato
+const MAX_POR_IP_POR_HORA = 6
+
+let secretoCache: string | null = null
+
+async function secretoToken(): Promise<string> {
+  if (secretoCache) return secretoCache
+  const [fila] = await sql`
+    select value from public.solarpool_form_config where key = 'token_secret' limit 1`
+  if (!fila) throw new Error("Falta solarpool_form_config.token_secret")
+  secretoCache = fila.value as string
+  return secretoCache
+}
+
+async function firmar(datos: string): Promise<string> {
+  const clave = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(await secretoToken()),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  )
+  const firma = await crypto.subtle.sign("HMAC", clave, new TextEncoder().encode(datos))
+  return Array.from(new Uint8Array(firma)).map((b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+async function emitirToken(): Promise<string> {
+  const ts = Date.now()
+  const nonce = crypto.randomUUID()
+  const datos = `${ts}.${nonce}`
+  return `${datos}.${await firmar(datos)}`
+}
+
+// Comparacion en tiempo constante, para no filtrar la firma byte a byte.
+function igualSeguro(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let dif = 0
+  for (let i = 0; i < a.length; i++) dif |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return dif === 0
+}
+
+async function verificarToken(token: string): Promise<{ ok: true } | { ok: false; motivo: string }> {
+  const partes = (token || "").split(".")
+  if (partes.length !== 3) return { ok: false, motivo: "formato" }
+  const [tsTexto, nonce, firma] = partes
+
+  if (!igualSeguro(firma, await firmar(`${tsTexto}.${nonce}`))) {
+    return { ok: false, motivo: "firma" }
+  }
+
+  const ts = Number(tsTexto)
+  if (!Number.isFinite(ts)) return { ok: false, motivo: "ts" }
+  const edad = Date.now() - ts
+  if (edad < EDAD_MINIMA_MS) return { ok: false, motivo: "demasiado rapido" }
+  if (edad > EDAD_MAXIMA_MS) return { ok: false, motivo: "vencido" }
+
+  // Un solo uso: la clave primaria es la que rechaza el reenvio.
+  try {
+    await sql`insert into public.solarpool_form_nonces (nonce) values (${nonce})`
+  } catch {
+    return { ok: false, motivo: "reusado" }
+  }
+  return { ok: true }
+}
+
 // ------------------------------------------------------------------ handler
 
 Deno.serve(async (req) => {
@@ -332,6 +430,19 @@ Deno.serve(async (req) => {
 
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: cors(origin) })
+  }
+  // El formulario pide un token al cargar la pagina.
+  if (req.method === "GET") {
+    try {
+      if (Math.random() < 0.02) {
+        sql`delete from public.solarpool_form_nonces where usado_at < now() - interval '24 hours'`
+          .catch((err) => console.error("limpieza de nonces:", err))
+      }
+      return json({ token: await emitirToken() }, 200, origin)
+    } catch (err) {
+      console.error("no se pudo emitir el token:", err)
+      return json({ error: "No se pudo iniciar el formulario." }, 500, origin)
+    }
   }
   if (req.method !== "POST") {
     return json({ ok: false, error: "Método no permitido" }, 405, origin)
@@ -359,6 +470,13 @@ Deno.serve(async (req) => {
   campos.name = limpiar(campos.name, 120)
   campos.telefono = limpiar(campos.telefono, 40)
 
+  // Trampa: un campo oculto que una persona nunca ve ni completa. Si viene
+  // lleno es un bot. Se responde ok para no ensenarle que lo detectamos.
+  if (limpiar(camposBrutos.empresa_web, 200)) {
+    console.log("descartado por honeypot:", campos.email)
+    return json({ ok: true, id: 0, descartado: true }, 200, origin)
+  }
+
   if (campos.name.length < 2) {
     return json({ ok: false, error: "Ingresá tu nombre." }, 422, origin)
   }
@@ -366,14 +484,22 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: "Ingresá un email válido." }, 422, origin)
   }
 
-  // Verificación humana: la misma suma que muestra el formulario.
-  const esperado = limpiar(camposBrutos.hp_expected, 10)
-  const respuesta = limpiar(camposBrutos.captcha, 10)
-  if (!esperado || !respuesta || esperado !== respuesta) {
-    return json({ ok: false, error: "Respondé correctamente la verificación." }, 422, origin)
+  // Token firmado por el servidor: con vencimiento y de un solo uso.
+  const token = limpiar(camposBrutos.form_token, 200)
+  const verificado = await verificarToken(token)
+  if (!verificado.ok) {
+    console.log("token rechazado:", verificado.motivo, campos.email)
+    return json({
+      ok: false,
+      error: verificado.motivo === "demasiado rapido"
+        ? "Tomate unos segundos para completar el formulario."
+        : "La verificación venció. Recargá la página e intentá de nuevo.",
+    }, 422, origin)
   }
 
-  // Freno simple contra reenvíos: 3 por email cada 10 minutos.
+  const ipCliente = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null
+
+  // Freno por email: 3 cada 10 minutos.
   const [{ recientes }] = await sql`
     select count(*)::int as recientes from public.solarpool_leads
     where email = ${campos.email} and created_at > now() - interval '10 minutes'`
@@ -381,9 +507,20 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: "Ya recibimos tu consulta. Te vamos a responder a la brevedad." }, 429, origin)
   }
 
+  // Freno por IP: sin esto, rotar el email alcanzaba para mandar cientos.
+  if (ipCliente) {
+    const [{ desdeIp }] = await sql`
+      select count(*)::int as "desdeIp" from public.solarpool_leads
+      where ip = ${ipCliente} and created_at > now() - interval '1 hour'`
+    if (desdeIp >= MAX_POR_IP_POR_HORA) {
+      console.log("limite por IP:", ipCliente)
+      return json({ ok: false, error: "Recibimos varias consultas desde esta conexión. Probá más tarde." }, 429, origin)
+    }
+  }
+
   const { bandeja, producto } = clasificarBandeja(meta, campos)
   const origenLegible = clasificarOrigen(meta)
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null
+  const ip = ipCliente
   const userAgent = limpiar(meta.user_agent ?? req.headers.get("user-agent"), 400)
 
   const direccion = [campos.localidad, campos.provincia].filter(Boolean).join(", ") || null
@@ -435,9 +572,9 @@ Deno.serve(async (req) => {
         values
           (${campos.name}, ${campos.email}, ${campos.telefono || null}, ${mensaje},
            'CONTACT', 'NEW', now(), now(),
-           ${bandeja}, 'form', 'nuevo',
+           ${bandeja}, ${bandeja ? "form" : "auto"}, 'nuevo',
            ${tipo === "presupuesto" ? "presupuesto" : "contacto"}, ${producto},
-           ${tipo === "presupuesto" ? "presupuesto" : "informacion"},
+           ${tipo === "presupuesto" ? "presupuesto" : "consulta"},
            ${producto}, ${direccion}, true, ${"solarpool:" + lead.id}, now())
         returning id`
 
@@ -448,7 +585,7 @@ Deno.serve(async (req) => {
            last_interaction_date, last_interaction_type)
         values
           (${campos.name}, ${campos.email}, ${campos.telefono || null}, 'nuevo',
-           'solarpool.com.ar', ${bandeja}, ${tipo === "presupuesto" ? "alta" : "media"},
+           'solarpool.com.ar', ${bandeja ?? "consulta_web"}, ${tipo === "presupuesto" ? "alta" : "media"},
            ${cm.id}, ${campos.localidad || null}, ${campos.provincia || null},
            ${direccion}, ${notas}, now(), 'formulario_web')`
 

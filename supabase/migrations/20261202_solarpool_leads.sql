@@ -69,3 +69,31 @@ begin
   return new;
 end;
 $function$;
+
+-- ── Verificación de los formularios (reemplaza la suma aleatoria) ────────────
+-- La suma no protegía nada: la respuesta esperada viajaba en un input oculto de
+-- la misma página, así que el bot la leía y la mandaba. Ahora el servidor emite
+-- un token firmado (HMAC) con vencimiento y de un solo uso.
+create table if not exists public.solarpool_form_config (
+  key text primary key,
+  value text not null
+);
+alter table public.solarpool_form_config enable row level security;
+
+insert into public.solarpool_form_config (key, value)
+values ('token_secret', encode(extensions.gen_random_bytes(32), 'hex'))
+on conflict (key) do nothing;
+
+create table if not exists public.solarpool_form_nonces (
+  nonce text primary key,
+  usado_at timestamptz not null default now()
+);
+create index if not exists solarpool_form_nonces_usado_at_idx
+  on public.solarpool_form_nonces (usado_at);
+alter table public.solarpool_form_nonces enable row level security;
+
+comment on table public.solarpool_form_nonces is 'Tokens de formulario ya usados. Impide reenviar el mismo token. Se pueden borrar los de mas de 2 horas.';
+
+-- Para el límite por IP.
+create index if not exists solarpool_leads_ip_created_idx
+  on public.solarpool_leads (ip, created_at desc);
