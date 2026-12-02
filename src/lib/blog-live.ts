@@ -97,5 +97,11 @@ export function pintarPost(post: PostLive): void {
   }
 
   const contenido = el('live-post-contenido');
-  if (contenido) contenido.innerHTML = contenidoHtml(post);
+  if (contenido) {
+    contenido.innerHTML = contenidoHtml(post);
+    // Este innerHTML pisa el resaltado que Prism ya habia aplicado al HTML
+    // generado en el build, asi que hay que volver a resaltar. La funcion la
+    // define el Layout y carga Prism solo si hay bloques de codigo.
+    (window as any).spResaltarCodigo?.();
+  }
 }

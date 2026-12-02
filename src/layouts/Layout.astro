@@ -65,9 +65,12 @@ const ogImage = new URL(image ?? '/img/solarpool.png', Astro.site);
 		<meta name="theme-color" content="#ffffff">
 
 		<!-- Libraries Stylesheet -->
-		<link rel="stylesheet" href="lib/animate/animate.min.css"/>
-		<link href="lib/lightbox/css/lightbox.min.css" rel="stylesheet">
-		<link href="lib/owlcarousel/assets/owl.carousel.min.css" rel="stylesheet">
+		<!-- Con ruta relativa estos tres CSS se resolvian contra la URL actual, asi
+		     que daban 404 en toda pagina anidada (/blog/..., /productos/...) y las
+		     animaciones, el lightbox y el carrusel quedaban sin estilos. -->
+		<link rel="stylesheet" href="/lib/animate/animate.min.css"/>
+		<link href="/lib/lightbox/css/lightbox.min.css" rel="stylesheet">
+		<link href="/lib/owlcarousel/assets/owl.carousel.min.css" rel="stylesheet">
 		<!-- Prism for code highlighting -->
 		<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.css" />
 
@@ -174,9 +177,30 @@ const ogImage = new URL(image ?? '/img/solarpool.png', Astro.site);
 	</head>
 	<body>
 		<slot />
-		<script type="module">
-		// Run Prism highlight for code blocks after hydration
-		import('prismjs');
+		<!--
+		  Sin el type="module" Astro procesa este script con Vite, que resuelve
+		  'prismjs' a un chunk propio. Con type="module" el especificador salia
+		  crudo al navegador y tiraba "Failed to resolve module specifier
+		  'prismjs'" en todas las paginas.
+		-->
+		<script>
+		// Prism se carga solo donde hay bloques de codigo: son 7 paginas del blog,
+		// no las 190. El bundle por defecto trae markup/css/clike/javascript, asi
+		// que la gramatica de YAML (el unico lenguaje que usa el blog hoy) va
+		// aparte. El highlightAll() va explicito: importado como modulo, Prism no
+		// resalta solo.
+		let prismListo = null;
+		window.spResaltarCodigo = function () {
+			if (!document.querySelector('pre code, code[class*="language-"]')) return;
+			if (!prismListo) {
+				prismListo = import('prismjs')
+					.then(function () { return import('prismjs/components/prism-yaml'); });
+			}
+			return prismListo.then(function () {
+				if (window.Prism && window.Prism.highlightAll) window.Prism.highlightAll();
+			});
+		};
+		window.spResaltarCodigo();
 		// Enable lazy loading observer for images if supported
 		if ('loading' in HTMLImageElement.prototype) {
 			// native lazy loading, nothing needed
