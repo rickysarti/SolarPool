@@ -87,7 +87,90 @@ const ogImage = new URL(image ?? '/img/solarpool.png', Astro.site);
 
 		gtag('config', 'G-REM5GT1CEK');
 		gtag('config', 'AW-995509386');
-		</script>		
+		</script>
+		<!--
+		  Atribución de los formularios. Corre en TODAS las páginas porque el dato
+		  importante (por dónde entró y qué miró antes de pedir el presupuesto) se
+		  pierde si sólo se mira la página del formulario: un pedido de cobertores
+		  y uno de climatización de pileta llegan al mismo formulario.
+		  Guarda en sessionStorage: página de entrada, campaña (utm/gclid) y el
+		  recorrido completo. window.spAtribucion() lo devuelve armado.
+		-->
+		<script is:inline>
+		(function () {
+			var CLAVES_UTM = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content'];
+			var CLAVES_ID = ['gclid', 'gbraid', 'wbraid', 'fbclid', 'msclkid'];
+			var MAX_RECORRIDO = 25;
+
+			function leer(clave, porDefecto) {
+				try { var v = sessionStorage.getItem(clave); return v === null ? porDefecto : v; }
+				catch (e) { return porDefecto; }
+			}
+			function guardar(clave, valor) {
+				try { sessionStorage.setItem(clave, valor); } catch (e) { /* modo privado */ }
+			}
+			function leerJSON(clave) {
+				try { return JSON.parse(leer(clave, '{}')) || {}; } catch (e) { return {}; }
+			}
+
+			try {
+				var params = new URLSearchParams(window.location.search || '');
+				var entrada = window.location.origin + window.location.pathname;
+
+				// Primer toque de la sesión: página de entrada y referente externo.
+				if (!leer('sp_landing', '')) {
+					guardar('sp_landing', entrada);
+					guardar('sp_landing_query', window.location.search || '');
+					guardar('sp_referrer_sesion', document.referrer || '');
+				}
+
+				// Campaña: se guarda la primera que aparezca, pero si el visitante
+				// vuelve a entrar por un aviso dentro de la misma sesión, se actualiza.
+				var utm = leerJSON('sp_utm');
+				var ids = leerJSON('sp_ids');
+				var hayNuevo = false;
+				CLAVES_UTM.forEach(function (k) {
+					var v = params.get(k);
+					if (v) { utm[k] = v; hayNuevo = true; }
+				});
+				CLAVES_ID.forEach(function (k) {
+					var v = params.get(k);
+					if (v) { ids[k] = v; hayNuevo = true; }
+				});
+				if (hayNuevo) {
+					guardar('sp_utm', JSON.stringify(utm));
+					guardar('sp_ids', JSON.stringify(ids));
+				}
+
+				// Recorrido: los paths visitados, en orden, sin repetir el último.
+				var recorrido = [];
+				try { recorrido = JSON.parse(leer('sp_recorrido', '[]')) || []; } catch (e) { recorrido = []; }
+				var actual = window.location.pathname + (window.location.search || '');
+				if (recorrido[recorrido.length - 1] !== actual) recorrido.push(actual);
+				if (recorrido.length > MAX_RECORRIDO) recorrido = recorrido.slice(-MAX_RECORRIDO);
+				guardar('sp_recorrido', JSON.stringify(recorrido));
+			} catch (e) { /* nunca romper la página por la atribución */ }
+
+			// Devuelve la atribución lista para mandar con el formulario.
+			window.spAtribucion = function () {
+				var recorrido = [];
+				try { recorrido = JSON.parse(leer('sp_recorrido', '[]')) || []; } catch (e) { recorrido = []; }
+				var ids = leerJSON('sp_ids');
+				return {
+					pagina: window.location.href,
+					// Página anterior: de acá sale si venía mirando cobertores o piletas.
+					referrer: document.referrer || leer('sp_referrer_sesion', '') || '',
+					landing: leer('sp_landing', window.location.origin + window.location.pathname),
+					landing_query: leer('sp_landing_query', window.location.search || ''),
+					recorrido: recorrido,
+					utm: leerJSON('sp_utm'),
+					gclid: ids.gclid || ids.gbraid || ids.wbraid || '',
+					ids: ids,
+					user_agent: navigator.userAgent
+				};
+			};
+		})();
+		</script>
 	</head>
 	<body>
 		<slot />

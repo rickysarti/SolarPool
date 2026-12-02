@@ -11,7 +11,12 @@ import Footer from '../components/Footer.astro';
           }
     </style>
         <script is:inline>
-                // humanproof para budget-form
+                // Formularios de SolarPool. Van a nuestra propia función
+                // (solarpool-contact), que avisa a rsarti@solarpool.com.ar con
+                // todos los datos y el recorrido, y NO le responde nada al cliente.
+                const SOLARPOOL_ENDPOINT = "https://ddocohkgabfhsolfarvr.supabase.co/functions/v1/solarpool-contact";
+
+                // humanproof: genera una suma simple y valida en el submit
                 function initHumanProof(formId) {
                         try {
                                 const a = Math.floor(Math.random() * 8) + 1;
@@ -23,56 +28,86 @@ import Footer from '../components/Footer.astro';
                         } catch (e) { console.log('initHumanProof error', e); }
                 }
 
-                function submitToAPI(e) {
-                        e.preventDefault();
-                        var URL = "https://api.solarpool.com.ar/near/contact";
-                        let form = document.querySelector("#budget-form");
-                        let inputs = Array.from(form.querySelectorAll("*[name]"));
-                        let data = inputs.reduce((map, input) => {
-                            map[input.name] = input.value;
-                            return map;
-                        }, {});
+                // Junta TODOS los campos del formulario, incluso los que sólo
+                // tienen id y no name, así no se pierde ningún dato del pedido.
+                function recolectarCampos(form) {
+                        const campos = {};
+                        Array.from(form.querySelectorAll('input, textarea, select')).forEach(function (el) {
+                                const clave = el.getAttribute('name') || el.id;
+                                if (!clave) return;
+                                if (el.type === 'radio') { if (el.checked) campos[clave] = el.value; return; }
+                                if (el.type === 'checkbox') { campos[clave] = el.checked ? 'sí' : 'no'; return; }
+                                const valor = (el.value || '').trim();
+                                if (valor) campos[clave] = valor;
+                        });
+                        return campos;
+                }
 
-                        const expected = form.querySelector('#budget-form-hp-expected')?.value;
-                        const answer = form.querySelector('input[name="captcha"]')?.value;
-                        if (!expected || !answer || String(answer).trim() !== String(expected).trim()) {
+                async function enviarFormulario(e, formId, tipo, exito) {
+                        if (e && e.preventDefault) e.preventDefault();
+                        const form = document.querySelector('#' + formId);
+                        if (!form) return false;
+                        const boton = form.querySelector('button[type="button"]');
+                        const campos = recolectarCampos(form);
+
+                        const esperado = form.querySelector('#' + formId + '-hp-expected')?.value;
+                        const respuesta = form.querySelector('input[name="captcha"]')?.value;
+                        if (!esperado || !respuesta || String(respuesta).trim() !== String(esperado).trim()) {
                                 alert('Por favor responda correctamente la pregunta de verificación humana.');
-                                initHumanProof(form.id);
+                                initHumanProof(formId);
                                 return false;
                         }
 
-                        data["_origin"] = document.referrer || window.location.hash || window.location.pathname;
+                        if (boton) {
+                                boton.dataset.textoOriginal = boton.textContent;
+                                boton.disabled = true;
+                                boton.textContent = 'Enviando...';
+                        }
 
-                        fetch(URL, {
-                            method: "POST",
-                            body: JSON.stringify(data),
-                            mode: "no-cors",
-                            headers: {
-                                "Content-Type": "application/json; charset=utf-8",
-                            },
-                        })
-                            .then((res) => res.text())
-                            .catch((error) => {
-                                alert("Ops! por favor intente nuevamente!");
+                        try {
+                                const res = await fetch(SOLARPOOL_ENDPOINT, {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({
+                                                tipo: tipo,
+                                                campos: campos,
+                                                meta: typeof window.spAtribucion === 'function' ? window.spAtribucion() : {}
+                                        })
+                                });
+                                const data = await res.json().catch(function () { return null; });
+                                if (!res.ok || !data || !data.ok) {
+                                        throw new Error((data && data.error) || 'No pudimos enviar el formulario. Intente nuevamente.');
+                                }
+
+                                form.innerHTML = '<h3>Su solicitud fue enviada. Responderemos a la brevedad</h3>';
+                                if (typeof gtag === 'function') {
+                                        gtag('event', 'conversion', {
+                                                'send_to': 'AW-995509386/HaknCKTt3aMDEIqJ2doD',
+                                                'event_callback': function () { console.log('Conversion tracked'); }
+                                        });
+                                }
+                                if (typeof exito === 'function') exito();
+                        } catch (error) {
                                 console.log(error);
-                            })
-                            .then((response) => {
-                                console.log(response);
-                                form.innerHTML="<h3>Su solicitud fue enviada. Responderemos a la brevedad</h3>";
-                                gtag('event', 'conversion', {
-                                    'send_to': 'AW-995509386/HaknCKTt3aMDEIqJ2doD',
-                                    'event_callback': ()=>{ console.log('Conversion tracked') }
-                            });
-                            window.location="#top";
+                                alert(error.message || 'Ops! por favor intente nuevamente!');
+                                if (boton) {
+                                        boton.disabled = false;
+                                        boton.textContent = boton.dataset.textoOriginal || 'Enviar';
+                                }
+                        }
+                        return false;
+                }
+                function submitToAPI(e) {
+                        return enviarFormulario(e, 'budget-form', 'presupuesto', function () {
+                                window.location = "#top";
+                        });
+                }
 
-                            return false;
-                            });
-                    }
-
-                    if (typeof window !== 'undefined') {
+                if (typeof window !== 'undefined') {
                         document.addEventListener('DOMContentLoaded', function(){ initHumanProof('budget-form'); });
-                    }
-                    </script>
+                }
+                </script>
+
 	<Header page="presupuesto"/>
 <!-- Header Start -->
         <div id="top" name="top" class="container-fluid page-banner-solicitud bg-breadcrumb grey">
